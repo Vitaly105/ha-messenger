@@ -1,0 +1,21 @@
+{
+  "domain": "ha_messenger",
+  "name": "HA Messenger",
+  "version": "1.0.3",
+  "documentation": "https://github.com/Vitaly105/ha-messenger",
+  "dependencies": [
+    "http",
+    "frontend",
+    "panel_custom",
+    "websocket_api"
+  ],
+  "after_dependencies": [
+    "mobile_app",
+    "notify",
+    "camera"
+  ],
+  "codeowners": [
+    "@Vitaly105"
+  ],
+  "requirements": []
+}
