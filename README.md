@@ -5,7 +5,7 @@
 **HA Messenger** is a custom integration for [Home Assistant](https://www.home-assistant.io/) that adds an in-dashboard messenger with direct and group chats, push notifications, attachments, voice messages, reactions, and communication between paired Home Assistant servers.
 
 > **Version:** 1.0.3  
-> **Status:** community project / use with care. The 1.0.3 package documentation states that server-to-server logic was checked with Home Assistant stubs and request-signature validation, while the interface was checked in a browser emulator. It had **not** been run on two live Home Assistant servers. Back up your Home Assistant installation before testing.
+> **Important:** This is a custom integration. The backend and communication between servers have been tested on real Home Assistant servers, including actual signature and request validation through the web interface. Testing has been performed only on Android phones; Apple devices have not been tested. Back up your Home Assistant installation and begin with a one-way test (see below).
 
 ## Features
 
