@@ -24,7 +24,7 @@ Feature availability and limits are described in the Russian user guide.
 
 ## Repository status
 
-**This repository is being prepared for its first complete source-code publication. Do not install it yet.** The documentation and HACS metadata have been added, but the complete integration package and Russian user guide have not yet been committed. Installation instructions below describe the intended setup and will become usable after the source package is published.
+**The Russian user guide is now published.** The complete integration source package has not yet been committed, so the repository is not ready for installation. The installation sections below describe the intended setup only.
 
 ## Intended installation
 
@@ -46,7 +46,7 @@ Feature availability and limits are described in the Russian user guide.
 
 ## Documentation
 
-- [Русская инструкция](README_RU.md) — will be added with the source package.
+- [Русская инструкция](README_RU.md) — полное руководство пользователя для версии 1.0.3.
 - [English overview](README.md)
 
 ## Important security notes
