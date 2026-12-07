@@ -1,6 +1,6 @@
 # HA Messenger
 
-[Русская версия](README_RU.md) · [English](#english)
+[Русская версия](README_RU.md) · [English overview below](#english)
 
 **HA Messenger** is a custom integration for [Home Assistant](https://www.home-assistant.io/) that adds an in-dashboard messenger with direct and group chats, push notifications, attachments, voice messages, reactions, and communication between paired Home Assistant servers.
 
@@ -22,11 +22,13 @@
 
 Feature availability and limits are described in the Russian user guide.
 
-## Installation
+## Repository status
+
+**This repository is being prepared for its first complete source-code publication. Do not install it yet.** The documentation and HACS metadata have been added, but the complete integration package and Russian user guide have not yet been committed. Installation instructions below describe the intended setup and will become usable after the source package is published.
+
+## Intended installation
 
 ### HACS
-
-The repository is intended to be distributed as a custom HACS integration.
 
 1. Open HACS in Home Assistant.
 2. Open **Integrations**.
@@ -34,9 +36,7 @@ The repository is intended to be distributed as a custom HACS integration.
 4. Add `Vitaly105/ha-messenger` and select category **Integration**.
 5. Find **HA Messenger** in HACS and install it.
 6. Restart Home Assistant.
-7. Add/configure the integration as described in the user guide.
-
-If HACS does not recognize the repository, install it manually.
+7. Configure the integration following the user guide.
 
 ### Manual installation
 
@@ -46,7 +46,7 @@ If HACS does not recognize the repository, install it manually.
 
 ## Documentation
 
-- [Русская инструкция](README_RU.md)
+- [Русская инструкция](README_RU.md) — will be added with the source package.
 - [English overview](README.md)
 
 ## Important security notes
@@ -83,5 +83,3 @@ This project is distributed under the MIT License. See [LICENSE](LICENSE).
 HA Messenger is a custom Home Assistant integration that provides an in-dashboard messenger. It supports direct and group conversations, paired-server messaging, notifications, media attachments, voice messages, emoji reactions, camera event messages, and configurable storage/history cleanup.
 
 **Important:** Version 1.0.3 documentation says that the backend and inter-server exchange were tested with Home Assistant stubs and request-signature checks, and the frontend was tested in a browser emulator. The package had not been tested on two live Home Assistant servers. Always make a backup and test carefully.
-
-See the [Russian user guide](README_RU.md) for detailed feature descriptions, configuration, limits, and troubleshooting.
