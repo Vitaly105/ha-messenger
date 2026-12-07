@@ -5,7 +5,7 @@
 **HA Messenger** is a custom integration for [Home Assistant](https://www.home-assistant.io/) that adds an in-dashboard messenger with direct and group chats, push notifications, attachments, voice messages, reactions, and communication between paired Home Assistant servers.
 
 > **Version:** 1.0.3  
-> **Important:** This is a custom integration. The backend and communication between servers have been tested on real Home Assistant servers, including actual signature and request validation through the web interface. Testing has been performed only on Android phones; Apple devices have not been tested. Back up your Home Assistant installation and begin with a one-way test (see below).
+> **Important:** This is a custom integration. The backend and communication between servers have been tested on real Home Assistant servers, with actual request signing and validation tested through the web interface. Testing has been performed only on Android phones; Apple devices have not been tested. Make a backup and start with a one-way test (see the testing instructions in the user guide).
 
 ## Features
 
@@ -20,7 +20,7 @@
 - Attachment storage management and history cleanup.
 - Server pairing using a temporary pairing code.
 
-Feature availability and limits are described in the Russian user guide.
+The integration also supports camera-based photo capture, video messages with camera selection, camera/event notifications through automations, cross-server media delivery with a retry queue, configurable attachment storage, automatic history cleanup, pairing codes, and per-user privacy settings. Detailed behavior, limits, setup steps, and troubleshooting are described in the Russian user guide.
 
 ## Repository status
 
@@ -59,7 +59,7 @@ Feature availability and limits are described in the Russian user guide.
 
 ## Compatibility and testing
 
-This project is a custom integration and is not an official Home Assistant component. The 1.0.3 release notes explicitly list several items that were not validated on live installations, including real phone camera/microphone permissions and larger video uploads through reverse proxies. Test first with a small photo and a non-critical test account.
+This is a community-made custom integration, not an official Home Assistant component. The backend and communication between servers have been tested on real Home Assistant servers, including request signing and validation through the web interface. Phone testing has been performed only on Android. Apple devices have not been tested. Make a full Home Assistant backup before installation or upgrade, and begin testing with one-way communication before enabling two-way use.
 
 ## Contributing and support
 
@@ -80,6 +80,6 @@ This project is distributed under the MIT License. See [LICENSE](LICENSE).
 
 ## English
 
-HA Messenger is a custom Home Assistant integration that provides an in-dashboard messenger. It supports direct and group conversations, paired-server messaging, notifications, media attachments, voice messages, emoji reactions, camera event messages, and configurable storage/history cleanup.
+HA Messenger is a custom Home Assistant integration that provides an in-dashboard messenger. It supports direct and group chats, communication between paired Home Assistant servers, push notifications, photo/video/voice attachments, emoji and reactions, camera/event messages, delivery and read receipts, online and typing indicators, configurable attachment storage, history cleanup, and server pairing through a temporary code.
 
-**Important:** Version 1.0.3 documentation says that the backend and inter-server exchange were tested with Home Assistant stubs and request-signature checks, and the frontend was tested in a browser emulator. The package had not been tested on two live Home Assistant servers. Always make a backup and test carefully.
+**Important:** The backend and communication between servers have been tested on real Home Assistant servers, with actual request signing and validation tested through the web interface. Testing has been performed only on Android phones; Apple devices have not been tested. Make a backup and start with a one-way test.
