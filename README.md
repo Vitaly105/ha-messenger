@@ -22,11 +22,7 @@
 
 The integration also supports camera-based photo capture, video messages with camera selection, camera/event notifications through automations, cross-server media delivery with a retry queue, configurable attachment storage, automatic history cleanup, pairing codes, and per-user privacy settings. Detailed behavior, limits, setup steps, and troubleshooting are described in the Russian user guide.
 
-## Repository status
-
-**The Russian user guide is now published.** The complete integration source package has not yet been committed, so the repository is not ready for installation. The installation sections below describe the intended setup only.
-
-## Intended installation
+## Installation
 
 ### HACS
 
