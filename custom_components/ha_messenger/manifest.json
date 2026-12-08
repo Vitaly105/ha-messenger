@@ -2,7 +2,7 @@
   "domain": "ha_messenger",
   "name": "HA Messenger",
   "version": "1.0.3",
-  "documentation": "https://github.com/Vitaly105/ha-messenger",
+  "documentation": "https://www.home-assistant.io/",
   "dependencies": [
     "http",
     "frontend",
@@ -14,8 +14,6 @@
     "notify",
     "camera"
   ],
-  "codeowners": [
-    "@Vitaly105"
-  ],
+  "codeowners": [],
   "requirements": []
 }

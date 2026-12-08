@@ -1,0 +1,35 @@
+send:
+  name: Отправить в мессенджер
+  description: Отправить сообщение (и снимок с камеры) пользователю или на соседний сервер.
+  fields:
+    message:
+      name: Текст
+      description: Текст сообщения или подпись к снимку.
+      example: "Движение во дворе"
+      selector:
+        text:
+    camera:
+      name: Камера
+      description: Камера, с которой прикрепить снимок.
+      selector:
+        entity:
+          domain: camera
+    sender:
+      name: Отправитель
+      description: "Имя отправителя. По умолчанию «Камера: <имя камеры>»."
+      example: "Камера: двор"
+      selector:
+        text:
+    to:
+      name: Кому
+      description: Имена пользователей (или all — всем). Для другого сервера — имена на том сервере.
+      default: all
+      example: "Иван"
+      selector:
+        object:
+    server:
+      name: Сервер
+      description: Идентификатор соседнего сервера (если сообщение надо отправить туда).
+      example: "anapa"
+      selector:
+        text:
