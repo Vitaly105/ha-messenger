@@ -28,7 +28,8 @@ class HaMessengerPanel extends HTMLElement {
     this._typingTimer = null;
     this._typingSentAt = 0;
     this._typingSentChat = "";
-    this._attach = { enabled: true, max_video_mb: 25, max_video_remote_mb: 15 };
+    this._attach = { enabled: true, max_video_mb: 25, max_video_remote_mb: 15, max_file_mb: 25 };
+    this._stickUntil = 0;       // пока идёт загрузка медиа, держим прокрутку внизу
     this._pendingAtt = null;     // {file, kind, url}
     this._rec = null;            // идёт запись голоса
     this._attUrls = new Map();   // id -> {url, exp}
@@ -64,6 +65,7 @@ class HaMessengerPanel extends HTMLElement {
 
   disconnectedCallback() {
     this._recStop(false);
+    if (this._call) this._callEnd(this._call.state === "incoming" ? "decline" : "hangup", "");
     if (this._typingTimer) { window.clearInterval(this._typingTimer); this._typingTimer = null; }
     if (this._beat) { window.clearInterval(this._beat); this._beat = null; }
     document.removeEventListener("visibilitychange", this._onVis);
@@ -120,6 +122,7 @@ class HaMessengerPanel extends HTMLElement {
       this._showMain();
       this.$("#cleanup").hidden = !this._isAdmin();
       this._loadSettingsMeta();
+      this._loadCalls();
       this._sendPresence();
       this._loadPeers();
     } catch (e) {
@@ -239,6 +242,7 @@ class HaMessengerPanel extends HTMLElement {
       this._loadChats();
       this._loadMessages(true);
       this._loadPeers();
+      this._loadCalls();
     }
   }
 
@@ -260,6 +264,8 @@ class HaMessengerPanel extends HTMLElement {
         this._browserNotify(ev.chat_id, m);
       }
       this._loadChatsSoon();
+    } else if (ev.event === "call") {
+      this._onCallEvent(ev);
     } else if (ev.event === "typing") {
       if (ev.user_id !== this._me) this._typingSet(ev.chat_id, ev.user_id, ev.name);
     } else if (ev.event === "status") {
@@ -403,6 +409,7 @@ class HaMessengerPanel extends HTMLElement {
 
   async _uploadAndSend(chatId, prepared, text) {
     const headers = { "Content-Type": prepared.mime };
+    if (prepared.kind === "file") headers["X-HAM-Kind"] = "file";
     if (prepared.duration != null) headers["X-HAM-Duration"] = String(prepared.duration);
     if (prepared.name) headers["X-HAM-Name"] = encodeURIComponent(prepared.name);
     let resp;
@@ -414,8 +421,18 @@ class HaMessengerPanel extends HTMLElement {
     return this._api({ type: "ha_messenger/send", chat_id: chatId, text, attachment_id: data.upload_id });
   }
 
+  _asFile(file) {
+    const remote = this._chat && this._chat.type === "remote";
+    const mb = (remote ? this._attach.max_video_remote_mb : this._attach.max_file_mb) || (remote ? 15 : 25);
+    const limit = mb * 1024 * 1024;
+    if (file.size > limit) throw new Error(`Файл слишком большой${remote ? " для отправки на другой сервер" : ""} (лимит ${this._fmtBytes(limit)})`);
+    return { blob: file, mime: "application/octet-stream", name: file.name || "file", kind: "file" };
+  }
+
   async _prepareFile(file) {
-    const kind = file.type.startsWith("video/") ? "video" : "image";
+    const kind = file.type.startsWith("video/") ? "video" : file.type.startsWith("image/") ? "image" : "file";
+    if (kind === "file") return this._asFile(file);
+    if (kind === "video" && !["video/mp4", "video/webm", "video/quicktime"].includes(file.type)) return this._asFile(file);
     if (kind === "video") {
       const limit = (this._attach.max_video_mb || 25) * 1024 * 1024;
       if (file.size > limit) throw new Error(`Видео слишком большое (лимит ${this._fmtBytes(limit)})`);
@@ -438,16 +455,18 @@ class HaMessengerPanel extends HTMLElement {
     if (["image/jpeg", "image/png", "image/webp"].includes(file.type) && file.size <= 8 * 1024 * 1024) {
       return { blob: file, mime: file.type, name: file.name };
     }
-    throw new Error("Не удалось обработать изображение");
+    return this._asFile(file);   // например HEIC/SVG: отправляем как обычный файл
   }
 
   _pendSet(file) {
     this._pendClear();
-    const kind = file.type.startsWith("video/") ? "video" : "image";
+    const kind = file.type.startsWith("video/") ? "video" : file.type.startsWith("image/") ? "image" : "file";
     let url = "";
     try { if (kind === "image") url = URL.createObjectURL(file); } catch (_) {}
     this._pendingAtt = { file, kind, url };
-    this.$("#pend-name").innerHTML = `${url ? `<img src="${url}" alt="">` : "🎬"} ${this._escape(file.name || (kind === "video" ? "Видео" : "Фото"))} · ${this._escape(this._fmtBytes(file.size))}`;
+    const icon = { video: "🎬", file: "📎", image: "🖼" }[kind];
+    const dflt = { video: "Видео", file: "Файл", image: "Фото" }[kind];
+    this.$("#pend-name").innerHTML = `${url ? `<img src="${url}" alt="">` : icon} ${this._escape(file.name || dflt)} · ${this._escape(this._fmtBytes(file.size))}`;
     this.$("#pending").hidden = false;
     this.$("#message").focus();
   }
@@ -643,6 +662,186 @@ class HaMessengerPanel extends HTMLElement {
       } catch (e) { this._error = this._errText(e); this._updateError(); }
     };
     try { if (st.rec.state !== "inactive") st.rec.stop(); else st.rec.onstop(); } catch (_) { st.stream.getTracks().forEach(t => t.stop()); }
+  }
+
+  // --------------------------------------------------------------- звонки
+  _callAvail() {
+    return !!(this._calls && this._calls.enabled && window.RTCPeerConnection && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  }
+
+  _updateCallBtn() {
+    const b = this.$("#call-btn"); if (!b) return;
+    const c = this._chat;
+    b.hidden = !(c && c.type === "direct" && this._calls && this._calls.enabled && window.RTCPeerConnection);
+  }
+
+  async _loadCalls() {
+    try {
+      const r = await this._api({ type: "ha_messenger/call_config" });
+      this._calls = { enabled: !!r.enabled, turn: !!r.turn };
+      const pending = r.pending || [];
+      if (r.enabled && !this._call && pending[0]) this._callIncoming(pending[0].call_id, pending[0].from, this._uname(pending[0].from));
+      else if (this._call && this._call.state === "incoming" && !pending.some(x => x.call_id === this._call.id)) this._callCleanup("Звонок завершён");
+    } catch (_) {}
+    this._updateCallBtn();
+  }
+
+  async _callMic() {
+    try { return await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch (e) {
+      this._error = e && e.name === "NotAllowedError"
+        ? "Доступ к микрофону запрещён. Разрешите его в настройках браузера или приложения Home Assistant."
+        : `Не удалось включить микрофон: ${this._errText(e)}`;
+      this._updateError(); return null;
+    }
+  }
+
+  async _callStart(peerId) {
+    if (this._call || !peerId) return;
+    if (!this._callAvail()) {
+      this._error = "Звонки недоступны: нужен адрес https:// и поддержка микрофона (WebRTC)."; this._updateError(); return;
+    }
+    const stream = await this._callMic(); if (!stream) return;
+    let res;
+    try { res = await this._api({ type: "ha_messenger/call_start", callee_id: peerId }); }
+    catch (e) { stream.getTracks().forEach(t => t.stop()); this._error = this._errText(e); this._updateError(); return; }
+    this._error = ""; this._updateError();
+    this._call = { id: res.call_id, role: "caller", peerId, peerName: this._uname(peerId), state: "calling", stream,
+                   ice: res.ice, pc: null, pendIce: [], muted: false, t0: 0, timer: null };
+    this._callShow();
+  }
+
+  _callIncoming(id, fromId, name) {
+    if (this._call) return;
+    this._call = { id, role: "callee", peerId: fromId, peerName: name || this._uname(fromId), state: "incoming", stream: null,
+                   ice: null, pc: null, pendIce: [], muted: false, t0: 0, timer: null };
+    try { if (navigator.vibrate) navigator.vibrate([300, 200, 300, 200, 300]); } catch (_) {}
+    this._callShow();
+  }
+
+  async _callAccept() {
+    const c = this._call; if (!c || c.state !== "incoming") return;
+    const stream = await this._callMic(); if (!stream) return;
+    if (this._call !== c) { stream.getTracks().forEach(t => t.stop()); return; }
+    c.stream = stream; c.state = "connecting"; this._callShow();
+    try {
+      const cfg = await this._api({ type: "ha_messenger/call_config" }); c.ice = cfg.ice;
+      this._callPc(c);
+      await this._api({ type: "ha_messenger/call_signal", call_id: c.id, kind: "accept" });
+    } catch (e) { this._callCleanup(this._errText(e)); }
+  }
+
+  _callSend(c, kind, data) {
+    const p = { type: "ha_messenger/call_signal", call_id: c.id, kind };
+    if (data !== undefined) p.data = data;
+    return this._api(p).catch(() => {});
+  }
+
+  _callPc(c) {
+    const pc = new RTCPeerConnection({ iceServers: c.ice || [] });
+    c.pc = pc;
+    c.stream.getTracks().forEach(t => pc.addTrack(t, c.stream));
+    pc.onicecandidate = e => { if (e.candidate) this._callSend(c, "ice", e.candidate.toJSON ? e.candidate.toJSON() : e.candidate); };
+    pc.ontrack = e => {
+      const a = this.$("#call-audio");
+      if (a && e.streams && e.streams[0]) { a.srcObject = e.streams[0]; try { const p = a.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {} }
+    };
+    pc.onconnectionstatechange = () => {
+      if (this._call !== c) return;
+      if (pc.connectionState === "connected" && c.state !== "active") {
+        c.state = "active"; c.t0 = Date.now();
+        c.timer = window.setInterval(() => this._callShow(), 500);
+        this._callShow();
+      } else if (pc.connectionState === "failed") {
+        this._callEnd("hangup", "Не удалось соединиться" + (this._calls && this._calls.turn ? "" : " (возможно, нужен TURN-сервер)"));
+      }
+    };
+  }
+
+  async _callFlush(c) {
+    const list = c.pendIce.splice(0);
+    for (const cand of list) { try { await c.pc.addIceCandidate(cand); } catch (_) {} }
+  }
+
+  async _onCallEvent(ev) {
+    if (ev.type === "incoming") { this._callIncoming(ev.call_id, ev.from, ev.from_name); return; }
+    const c = this._call;
+    if (!c || c.id !== ev.call_id) return;
+    try {
+      if (ev.type === "accept" && c.role === "caller") {
+        c.state = "connecting"; this._callShow();
+        this._callPc(c);
+        const offer = await c.pc.createOffer();
+        await c.pc.setLocalDescription(offer);
+        await this._callSend(c, "offer", { type: offer.type, sdp: offer.sdp });
+      } else if (ev.type === "offer" && c.pc) {
+        await c.pc.setRemoteDescription(ev.data);
+        await this._callFlush(c);
+        const answer = await c.pc.createAnswer();
+        await c.pc.setLocalDescription(answer);
+        await this._callSend(c, "answer", { type: answer.type, sdp: answer.sdp });
+      } else if (ev.type === "answer" && c.pc) {
+        await c.pc.setRemoteDescription(ev.data);
+        await this._callFlush(c);
+      } else if (ev.type === "ice") {
+        if (c.pc && c.pc.remoteDescription) { try { await c.pc.addIceCandidate(ev.data); } catch (_) {} }
+        else c.pendIce.push(ev.data);
+      } else if (ev.type === "ended") {
+        const note = { declined: "Звонок отклонён", missed: c.role === "caller" ? "Нет ответа" : "Пропущенный звонок", failed: "Звонок не состоялся" }[ev.outcome] || "Звонок завершён";
+        this._callCleanup(note);
+      }
+    } catch (e) { this._callEnd("hangup", `Ошибка звонка: ${this._errText(e)}`); }
+  }
+
+  _callEnd(kind, note) {
+    const c = this._call; if (!c) return;
+    this._callSend(c, kind);
+    this._callCleanup(note);
+  }
+
+  _callMute() {
+    const c = this._call; if (!c || !c.stream) return;
+    c.muted = !c.muted;
+    c.stream.getAudioTracks().forEach(t => { t.enabled = !c.muted; });
+    this._callShow();
+  }
+
+  _callCleanup(note) {
+    const c = this._call; this._call = null;
+    if (c) {
+      if (c.timer) window.clearInterval(c.timer);
+      try { if (c.stream) c.stream.getTracks().forEach(t => t.stop()); } catch (_) {}
+      try { if (c.pc) c.pc.close(); } catch (_) {}
+      const a = this.$("#call-audio"); if (a) { try { a.srcObject = null; } catch (_) {} }
+    }
+    const el = this.$("#call"); if (!el) return;
+    if (c && note) {
+      el.hidden = false;
+      el.querySelector("#call-name").textContent = c.peerName;
+      el.querySelector("#call-avatar").textContent = (c.peerName || "?").trim().charAt(0).toUpperCase();
+      el.querySelector("#call-status").textContent = note;
+      ["#call-mute", "#call-decline", "#call-accept", "#call-hang"].forEach(sel => { el.querySelector(sel).hidden = true; });
+      window.setTimeout(() => { if (!this._call) el.hidden = true; }, 1800);
+    } else el.hidden = true;
+  }
+
+  _callShow() {
+    const el = this.$("#call"), c = this._call;
+    if (!el) return;
+    if (!c) { el.hidden = true; return; }
+    el.hidden = false;
+    const status = { calling: "Вызов…", incoming: "Входящий звонок", connecting: "Соединение…" }[c.state]
+      || this._fmtDur((Date.now() - c.t0) / 1000);
+    el.querySelector("#call-name").textContent = c.peerName;
+    el.querySelector("#call-avatar").textContent = (c.peerName || "?").trim().charAt(0).toUpperCase();
+    el.querySelector("#call-status").textContent = status;
+    el.querySelector("#call-accept").hidden = c.state !== "incoming";
+    el.querySelector("#call-decline").hidden = c.state !== "incoming";
+    el.querySelector("#call-hang").hidden = c.state === "incoming";
+    const m = el.querySelector("#call-mute");
+    m.hidden = c.state === "incoming";
+    m.textContent = c.muted ? "🔇" : "🎤";
+    m.classList.toggle("on", !!c.muted);
   }
 
   // --------------------------------------------------------------- смайлы
@@ -888,7 +1087,7 @@ class HaMessengerPanel extends HTMLElement {
         #menu.show { display:block; }
         .state { padding:28px 12px; text-align:center; color:var(--secondary-text-color); }
         .error { color:var(--error-color, #c62828); white-space:pre-wrap; padding:8px 14px; }
-        .layout { flex:1; min-height:0; display:grid; grid-template-columns:320px 1fr; }
+        .layout { flex:1; min-height:0; display:grid; grid-template-columns:320px 1fr; grid-template-rows:minmax(0,1fr); }
         .side { border-right:1px solid var(--divider-color); display:flex; flex-direction:column; min-height:0; background:var(--card-background-color); }
         .side-head { display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid var(--divider-color); font-weight:500; }
         .btn { border:0; border-radius:10px; padding:8px 14px; background:var(--primary-color); color:var(--text-primary-color, white); cursor:pointer; }
@@ -903,6 +1102,14 @@ class HaMessengerPanel extends HTMLElement {
         .grow { flex:1; }
         .pendbar { display:flex; align-items:center; gap:10px; padding:6px 14px; background:var(--secondary-background-color); font-size:13px; border-top:1px solid var(--divider-color); }
         .pendbar img { height:40px; border-radius:6px; }
+        .callov { position:fixed; inset:0; z-index:60; background:rgba(20,24,28,.96); color:#fff; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:24px; box-sizing:border-box; }
+        .callov .avatar { width:104px; height:104px; border-radius:50%; background:var(--primary-color, #03a9f4); display:flex; align-items:center; justify-content:center; font-size:46px; }
+        .callov .cname { font-size:24px; text-align:center; }
+        .callov .cstat { opacity:.8; font-size:16px; min-height:1.3em; text-align:center; }
+        .callov .cbtns { display:flex; gap:22px; margin-top:24px; }
+        .callov .cbtn { width:64px; height:64px; border-radius:50%; border:none; font-size:26px; cursor:pointer; color:#fff; background:#555; }
+        .callov .cbtn.green { background:#2e9e4f; } .callov .cbtn.red { background:#d32f2f; } .callov .cbtn.on { background:#fff; color:#000; }
+        .callov #call-hang { transform:rotate(135deg); }
         .recbar { flex-wrap:wrap; }
         .recbar .muted { font-size:12px; opacity:.7; }
         .recprev { height:64px; width:64px; object-fit:cover; border-radius:50%; background:#000; transform:scaleX(-1); }
@@ -923,6 +1130,9 @@ class HaMessengerPanel extends HTMLElement {
         .att-img { display:block; max-width:min(320px, 100%); max-height:320px; border-radius:10px; cursor:zoom-in; background:var(--secondary-background-color); min-width:80px; min-height:60px; }
         .att-video { display:block; max-width:min(320px, 100%); max-height:360px; border-radius:10px; background:#000; }
         .att-audio { display:block; width:min(260px, 100%); height:40px; }
+        .att-file { display:flex; align-items:center; gap:8px; padding:8px 10px; border-radius:10px; background:var(--secondary-background-color); color:inherit; text-decoration:none; max-width:min(320px, 100%); box-sizing:border-box; }
+        .att-file .fn { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; }
+        .att-file .fs { font-size:12px; color:var(--secondary-text-color); white-space:nowrap; }
         .att-gone { color:var(--secondary-text-color); font-style:italic; padding:4px 8px; font-size:13px; }
         .reacts { display:flex; flex-wrap:wrap; gap:4px; margin:3px 5px 0; align-items:center; }
         .rchip { border:1px solid var(--divider-color); background:var(--card-background-color); border-radius:12px; padding:1px 8px; font-size:13px; cursor:pointer; color:inherit; }
@@ -1059,9 +1269,22 @@ class HaMessengerPanel extends HTMLElement {
             <div class="list" id="list"></div>
           </div>
           <div class="main">
+            <div class="callov" id="call" hidden>
+              <div class="avatar" id="call-avatar"></div>
+              <div class="cname" id="call-name"></div>
+              <div class="cstat" id="call-status"></div>
+              <div class="cbtns">
+                <button class="cbtn" id="call-mute" title="Микрофон" aria-label="Микрофон" hidden>🎤</button>
+                <button class="cbtn red" id="call-decline" title="Отклонить" aria-label="Отклонить" hidden>✖</button>
+                <button class="cbtn green" id="call-accept" title="Принять" aria-label="Принять" hidden>📞</button>
+                <button class="cbtn red" id="call-hang" title="Завершить" aria-label="Завершить" hidden>📞</button>
+              </div>
+              <audio id="call-audio" autoplay playsinline></audio>
+            </div>
             <div class="chat-head" id="head" hidden>
               <button id="back" aria-label="Назад">←</button>
               <div class="title" id="title"></div>
+              <button class="ib" id="call-btn" title="Позвонить" aria-label="Позвонить" hidden>📞</button>
               <button class="btn secondary" id="manage" hidden>Участники</button>
             </div>
             <div class="placeholder" id="ph">Выберите чат слева или создайте группу.</div>
@@ -1080,7 +1303,7 @@ class HaMessengerPanel extends HTMLElement {
                 <button class="ib" id="mic-btn" title="Голосовое сообщение" aria-label="Голосовое сообщение">🎤</button>
                 <button class="btn" id="send">Отправить</button>
               </div>
-              <input type="file" id="file-input" accept="image/*,video/*" hidden>
+              <input type="file" id="file-input" hidden>
             </div>
           </div>
         </div>
@@ -1096,6 +1319,11 @@ class HaMessengerPanel extends HTMLElement {
     this.$("#newgroup").addEventListener("click", () => this._openGroupDialog(null));
     this.$("#tab-local").addEventListener("click", () => this._setTab("local"));
     this.$("#tab-remote").addEventListener("click", () => this._setTab("remote"));
+    this.$("#call-btn").addEventListener("click", () => { const c = this._chat; if (c && c.type === "direct") this._callStart((c.members || []).find(x => x !== this._me)); });
+    this.$("#call-accept").addEventListener("click", () => this._callAccept());
+    this.$("#call-decline").addEventListener("click", () => this._callEnd("decline", "Звонок отклонён"));
+    this.$("#call-hang").addEventListener("click", () => this._callEnd("hangup", "Звонок завершён"));
+    this.$("#call-mute").addEventListener("click", () => this._callMute());
     this.$("#manage").addEventListener("click", () => { const c = this._chat; if (c) this._openGroupDialog(c); });
     this.$("#list").addEventListener("click", e => {
       const item = e.target.closest(".item");
@@ -1125,7 +1353,6 @@ class HaMessengerPanel extends HTMLElement {
       const f = e.target.files && e.target.files[0];
       e.target.value = "";
       if (!f) return;
-      if (!/^(image|video)\//.test(f.type)) { this._error = "Можно прикрепить только фото или видео"; this._updateError(); return; }
       this._error = ""; this._updateError();
       this._pendSet(f);
     });
@@ -1288,6 +1515,7 @@ class HaMessengerPanel extends HTMLElement {
     const typingNow = this._typingText(chat.id);
     if (typingNow) sub = `<div class="sub typing">${this._escape(typingNow)}</div>`;
     this.$("#title").innerHTML = `${this._escape(chat.name)}${sub}`;
+    this._updateCallBtn();
     this.$("#manage").hidden = chat.type !== "group";
     this.$("#manage").textContent = chat.can_manage ? "Участники" : "О группе";
     this._updateCompose();
@@ -1302,7 +1530,7 @@ class HaMessengerPanel extends HTMLElement {
 
   _attHtml(a) {
     if (a.deleted) {
-      const lbl = { image: "Фото", video: "Видео", voice: "Голосовое сообщение" }[a.kind] || "Вложение";
+      const lbl = { image: "Фото", video: "Видео", voice: "Голосовое сообщение", file: "Файл" }[a.kind] || "Вложение";
       return `<div class="att-gone">🗑 ${lbl} удалено</div>`;
     }
     const id = this._escape(a.id);
@@ -1311,6 +1539,9 @@ class HaMessengerPanel extends HTMLElement {
     if (a.kind === "voice") {
       const d = a.duration ? ` <span class="tag">${this._escape(this._fmtDur(a.duration))}</span>` : "";
       return `<audio class="att-audio" data-att="${id}" controls preload="none"></audio>${d}`;
+    }
+    if (a.kind === "file") {
+      return `<a class="att-file" data-att="${id}" download="${this._escape(a.name || "file")}" target="_blank" rel="noopener"><span class="fi">📎</span><span class="fn">${this._escape(a.name || "Файл")}</span><span class="fs">${this._escape(this._fmtBytes(a.size || 0))}</span></a>`;
     }
     return "";
   }
@@ -1368,11 +1599,12 @@ class HaMessengerPanel extends HTMLElement {
       if (el.dataset.ready) return;
       el.dataset.ready = "1";
       const id = el.dataset.att;
-      this._attUrl(id).then(url => { el.src = url; }).catch(() => {});
+      const setUrl = url => { if (el.tagName === "A") el.href = url; else el.src = url; };
+      this._attUrl(id).then(setUrl).catch(() => {});
       el.addEventListener("error", () => {
         if (el.dataset.retried) return;
         el.dataset.retried = "1";
-        this._attUrl(id, true).then(url => { el.src = url; }).catch(() => {});
+        this._attUrl(id, true).then(setUrl).catch(() => {});
       });
     });
   }
@@ -1395,7 +1627,30 @@ class HaMessengerPanel extends HTMLElement {
       ? this._messages.map(m => this._msgHtml(m)).join("")
       : '<div class="state">Сообщений пока нет. Напишите первым.</div>';
     this._hydrate(h);
-    if (toBottom) h.scrollTop = h.scrollHeight;
+    if (toBottom) this._stickBottom();
+  }
+
+  // Открыли чат: показываем конец переписки и удерживаем его внизу, пока
+  // догружаются фото/видео (они меняют высоту уже после отрисовки).
+  _stickBottom() {
+    const h = this.$("#history");
+    if (!h) return;
+    this._stickUntil = Date.now() + 4000;
+    const go = () => {
+      if (Date.now() >= this._stickUntil) return;
+      h.scrollTop = h.scrollHeight;
+      // если прокручивается не сама лента, а страница целиком — показываем последнее сообщение через предков
+      const last = h.lastElementChild;
+      if (last && h.scrollHeight <= h.clientHeight + 1 && last.scrollIntoView) last.scrollIntoView({ block: "end" });
+    };
+    go();
+    window.requestAnimationFrame(go);
+    [60, 200, 600, 1500].forEach(ms => window.setTimeout(go, ms));
+    if (!h.dataset.stick) {
+      h.dataset.stick = "1";
+      ["load", "loadedmetadata", "loadeddata"].forEach(ev => h.addEventListener(ev, go, true));
+      ["wheel", "touchstart", "keydown", "mousedown"].forEach(ev => h.addEventListener(ev, () => { this._stickUntil = 0; }, { passive: true }));
+    }
   }
 
   _appendMessage(m, force = false) {
@@ -1661,7 +1916,7 @@ class HaMessengerPanel extends HTMLElement {
 
   _sTabs() {
     const st = this._st, t = [];
-    if (st.is_admin) t.push(["general", "Общие"], ["servers", "Серверы"], ["notify", "Уведомления"], ["storage", "Хранилище"]);
+    if (st.is_admin) t.push(["general", "Общие"], ["servers", "Серверы"], ["notify", "Уведомления"], ["storage", "Хранилище"], ["calls", "Звонки"]);
     t.push(["personal", "Личные"]);
     if (st.is_admin) t.push(["diag", "Диагностика"]);
     return t;
@@ -1679,7 +1934,7 @@ class HaMessengerPanel extends HTMLElement {
   _renderSettings() {
     const w = this._sWrap; if (!w || !w.isConnected) return;
     const tabs = this._sTabs();
-    const body = { general: () => this._sGeneral(), servers: () => this._sServers(), notify: () => this._sNotify(), storage: () => this._sStorage(),
+    const body = { general: () => this._sGeneral(), servers: () => this._sServers(), notify: () => this._sNotify(), storage: () => this._sStorage(), calls: () => this._sCalls(),
                    personal: () => this._sPersonal(), diag: () => this._sDiag() }[this._sTab]();
     w.querySelector(".dialog").innerHTML = `
       <h3>Настройки</h3>
@@ -1701,6 +1956,21 @@ class HaMessengerPanel extends HTMLElement {
 
   _chk(id, label, checked, hint) {
     return `<label class="pick"><input type="checkbox" id="${id}" ${checked ? "checked" : ""}><span class="pname">${label}${hint ? `<div class="hint">${hint}</div>` : ""}</span></label>`;
+  }
+
+  // --- Звонки
+  _sCalls() {
+    const c = (this._st.admin && this._st.admin.calls) || {};
+    const e = v => this._escape(v || "");
+    return `${this._chk("c-enabled", "Разрешить звонки", c.enabled !== false, "Голосовые звонки один на один внутри этого сервера.")}
+      <label class="field">STUN-сервер</label>
+      <input type="text" id="c-stun" value="${e(c.stun_url)}" placeholder="stun:stun.l.google.com:19302">
+      <label class="field">TURN-сервер</label>
+      <input type="text" id="c-turn" value="${e(c.turn_url)}" placeholder="turn:ВАШ_IP:3478">
+      <label class="field">Секрет TURN (static-auth-secret)</label>
+      <input type="password" id="c-secret" autocomplete="new-password" placeholder="${c.turn_secret_set ? "задан — оставьте пустым, чтобы не менять" : "не задан"}">
+      <div class="hint">STUN нужен всегда (публичный подойдёт). TURN нужен, когда прямое соединение невозможно (мобильные сети, строгий NAT); секрет общий с настройкой coturn (use-auth-secret), телефонам выдаются временные логины. Адреса можно перечислять через пробел.</div>
+      <div class="actions"><button class="btn secondary" id="c-clear" ${c.turn_secret_set ? "" : "disabled"}>Удалить секрет</button><button class="btn" id="c-save">Сохранить</button></div>`;
   }
 
   // --- Личные
@@ -1765,7 +2035,9 @@ class HaMessengerPanel extends HTMLElement {
       </div>
       <label class="field">Максимальный размер видео, МБ</label>
       <input type="number" id="s-video" min="1" max="500" value="${Number(at.max_video_mb) || 25}">
-      <label class="field">Максимальный размер видео для другого сервера, МБ</label>
+      <label class="field">Максимальный размер файла (любого типа), МБ</label>
+      <input type="number" id="s-file" min="1" max="500" value="${Number(at.max_file_mb) || 25}">
+      <label class="field">Максимальный размер видео и файлов для другого сервера, МБ</label>
       <input type="number" id="s-video-r" min="1" max="100" value="${Number(at.max_video_remote_mb) || 15}">
       <div class="hint">Лимит приёма от соседних серверов. Фото и голосовые передаются в обычных пределах (фото до 8 МБ, голос до 10 МБ). Крупное видео через интернет и прокси может не проходить.</div>
       <label class="field">Хранить вложения, дней (0 — не удалять)</label>
@@ -1843,7 +2115,7 @@ class HaMessengerPanel extends HTMLElement {
       <label class="field">Идентификатор (должен совпадать с идентификатором того сервера)</label>
       <input type="text" id="e-id" maxlength="40" value="${this._escape(peer ? peer.id : "")}" ${isNew ? "" : "disabled"} placeholder="например, anapa">
       <label class="field">Адрес</label>
-      <input type="text" id="e-url" value="${this._escape(peer ? peer.url : "")}" placeholder="https://server.example.invalid">
+      <input type="text" id="e-url" value="${this._escape(peer ? peer.url : "")}" placeholder="https://haos.example.keenetic.pro">
       <label class="field">Ключ (общий для двух серверов, от 16 символов)</label>
       <input type="text" id="e-key" autocomplete="off" placeholder="${isNew ? "" : "оставьте пустым, чтобы не менять"}" style="font-family:monospace">
       <div class="btns" style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
@@ -1923,10 +2195,23 @@ class HaMessengerPanel extends HTMLElement {
       catch (e) { this._sFail(e); }
     });
     // хранилище
+    const saveCalls = async extra => {
+      try {
+        const body = { type: "ha_messenger/settings_save", calls_enabled: q("#c-enabled").checked,
+          stun_url: q("#c-stun").value, turn_url: q("#c-turn").value, ...extra };
+        const res = await this._api(body);
+        this._adopt(res);
+        const r = await this._api({ type: "ha_messenger/settings" }); if (r.admin) this._st.admin = r.admin;
+        this._loadCalls();
+        this._sSay("Сохранено"); this._renderSettings();
+      } catch (e) { this._sFail(e); }
+    };
+    on("#c-save", () => { const v = q("#c-secret").value.trim(); saveCalls(v ? { turn_secret: v } : {}); });
+    on("#c-clear", () => saveCalls({ turn_secret: "" }));
     on("#s-save", async () => {
       try {
         const res = await this._api({ type: "ha_messenger/settings_save", attach_enabled: q("#s-enabled").checked,
-          max_video_mb: Math.max(1, parseInt(q("#s-video").value || "25", 10)), max_video_remote_mb: Math.min(100, Math.max(1, parseInt(q("#s-video-r").value || "15", 10))), attach_days: Math.max(0, parseInt(q("#s-days").value || "0", 10)) });
+          max_video_mb: Math.max(1, parseInt(q("#s-video").value || "25", 10)), max_video_remote_mb: Math.min(100, Math.max(1, parseInt(q("#s-video-r").value || "15", 10))), max_file_mb: Math.min(500, Math.max(1, parseInt(q("#s-file").value || "25", 10))), attach_days: Math.max(0, parseInt(q("#s-days").value || "0", 10)) });
         this._adopt(res);
         const r = await this._api({ type: "ha_messenger/settings" }); if (r.admin) this._st.admin = r.admin;
         if (r.attach) { this._attach = r.attach; this._updateCompose(); }

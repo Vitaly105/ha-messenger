@@ -16,7 +16,7 @@ send:
           domain: camera
     sender:
       name: Отправитель
-      description: "Имя отправителя. По умолчанию «Камера: <имя камеры>»."
+      description: Имя отправителя. По умолчанию «Камера: <имя камеры>».
       example: "Камера: двор"
       selector:
         text:

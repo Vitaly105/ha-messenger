@@ -36,7 +36,7 @@ from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import slugify
 
 DOMAIN = "ha_messenger"
-VERSION = "1.0.3"
+VERSION = "1.3.1"
 PANEL_URL_PATH = "ha-messenger"
 PANEL_ELEMENT = "ha-messenger-panel"
 STATIC_URL = "/ha_messenger_static/ha-messenger-panel.js"
@@ -93,7 +93,16 @@ _MIME_KIND = {
     "audio/webm": "voice", "audio/ogg": "voice", "audio/mp4": "voice", "audio/mpeg": "voice",
     "audio/aac": "voice",
 }
-_ATT_LABEL = {"image": "📷 Фото", "video": "🎬 Видео", "voice": "🎤 Голосовое сообщение"}
+_ATT_LABEL = {"image": "📷 Фото", "video": "🎬 Видео", "voice": "🎤 Голосовое сообщение",
+              "file": "📎 Файл"}
+
+
+def _clean_name(name: str) -> str:
+    """Имя файла для показа и скачивания: без путей и управляющих символов."""
+    name = "".join(ch for ch in str(name) if ch.isprintable() and ch not in "/\\\"")
+    return name.strip(" .")[:120]
+
+
 _SIDE_TYPES = ("receipt", "reaction")   # служебные записи очереди (не сообщения)
 _MAX_META = 6000                 # размер заголовка X-HAM-Meta
 _MAX_CAPTION = 1000              # подпись к файлу между серверами
@@ -182,6 +191,8 @@ class _State:
         self.default_path: str = ""
         # id(connection) -> {"connection", "msg_id", "user_id", "visible", "chat_id"}
         self.subs: dict[int, dict[str, Any]] = {}
+        # call_id -> активный/звонящий вызов (только в памяти)
+        self.calls: dict[str, dict[str, Any]] = {}
 
     def save(self) -> None:
         self.store.async_delay_save(lambda: self.data, 1.0)
@@ -1199,7 +1210,8 @@ async def _handle_peer_file(hass: HomeAssistant, state: _State | None,
         size = -1
     if not (from_user and to_user and len(from_user) <= 100 and len(to_user) <= 100
             and len(text) <= _MAX_CAPTION and _MSG_ID_RE.match(msg_id)
-            and _MIME_KIND.get(mime) == kind and size == length
+            and (_MIME_KIND.get(mime) == kind
+                 or (kind == "file" and mime == "application/octet-stream")) and size == length
             and re.fullmatch(r"[0-9a-f]{64}", sha)):
         return await reject("invalid")
     event = meta.get("event") is True
@@ -1217,7 +1229,7 @@ async def _handle_peer_file(hass: HomeAssistant, state: _State | None,
     if not cfg["enabled"]:
         return await reject("disabled")
     limit = {"image": _MAX_IMAGE, "video": cfg["max_video_remote_mb"] * 1024 * 1024,
-             "voice": _MAX_VOICE}[kind]
+             "voice": _MAX_VOICE, "file": cfg["max_video_remote_mb"] * 1024 * 1024}[kind]
     if length > limit:
         return await reject("too_large")
     base = _files_base(state)
@@ -1255,7 +1267,7 @@ async def _handle_peer_file(hass: HomeAssistant, state: _State | None,
     if total != length or digest.hexdigest() != sha:
         _unlink_paths([tmp])
         return {"ok": False, "error": "checksum"}, 200
-    if not _sniff(head, mime):
+    if kind != "file" and not _sniff(head, mime):
         _unlink_paths([tmp])
         return {"ok": False, "error": "unsupported"}, 200
 
@@ -1274,7 +1286,8 @@ async def _handle_peer_file(hass: HomeAssistant, state: _State | None,
         _unlink_paths([str(base / rel)])
         return {"ok": True, "duplicate": True}, 200
     state.data["files"][fid] = {"chat_id": chat_id, "path": rel, "mime": mime,
-                                "size": total, "kind": kind, "ts": time.time(), "sha256": sha}
+                                "size": total, "kind": kind, "ts": time.time(), "sha256": sha,
+                                "name": _clean_name(str(meta.get("name", "")))}
     att: dict[str, Any] = {"id": fid, "kind": kind, "mime": mime, "size": total}
     try:
         dur = float(meta.get("duration"))
@@ -1282,7 +1295,7 @@ async def _handle_peer_file(hass: HomeAssistant, state: _State | None,
                                               else 86400.0)), 1)
     except (TypeError, ValueError):
         pass
-    name = str(meta.get("name", ""))[:120]
+    name = _clean_name(str(meta.get("name", "")))
     if name:
         att["name"] = name
     item = _add_message(
@@ -1418,9 +1431,11 @@ async def ws_send(hass: HomeAssistant, connection: ActiveConnection, msg: dict) 
             return
         up = state.uploads.get(att_id)
         lim = _attach_cfg(state)["max_video_remote_mb"]
-        if up is not None and up["kind"] == "video" and up["size"] > lim * 1024 * 1024:
+        if up is not None and up["kind"] in ("video", "file") and up["size"] > lim * 1024 * 1024:
+            what = "Видео" if up["kind"] == "video" else "Файл"
             connection.send_error(msg["id"], "attachment_too_large",
-                                  f"Видео слишком большое для отправки на другой сервер (лимит {lim} МБ)")
+                                  f"{what} слишком большой для отправки на другой сервер (лимит {lim} МБ)"
+                                  .replace("Видео слишком большой", "Видео слишком большое"))
             return
     if len(text) > _MAX_TEXT_LENGTH:
         connection.send_error(
@@ -2217,6 +2232,7 @@ def _admin_view(state: _State, users: dict) -> dict:
         "general": {k: bool(c.get(k, True)) for k in _GENERAL_KEYS},
         "personal_visible": bool(c.get("personal_visible", True)),
         "attach": _attach_cfg(state),
+        "calls": _calls_cfg(state, secret=False),
         "server": {"id": state.server_id, "name": c.get("server_name") or ""},
         "peers": [_peer_public(state, p) for p in c.get("peers", [])],
         "notify_targets": c.get("notify_targets") or {},
@@ -2246,6 +2262,7 @@ async def ws_settings(hass: HomeAssistant, connection: ActiveConnection, msg: di
         "prefs": {k: bool(state.data["user_prefs"].get(me.id, {}).get(k, False)) for k in _PREF_KEYS},
     }
     out["attach"] = _attach_cfg(state)
+    out["calls"] = {"enabled": _calls_cfg(state, secret=False)["enabled"]}
     if me.is_admin:
         out["admin"] = _admin_view(state, await _active_users(hass))
         out["admin"]["attachments"] = await _attach_info(hass, state)
@@ -2282,7 +2299,12 @@ async def ws_prefs_set(hass: HomeAssistant, connection: ActiveConnection, msg: d
         vol.Optional("attach_enabled"): bool,
         vol.Optional("max_video_mb"): vol.All(int, vol.Range(min=1, max=500)),
         vol.Optional("max_video_remote_mb"): vol.All(int, vol.Range(min=1, max=100)),
+        vol.Optional("max_file_mb"): vol.All(int, vol.Range(min=1, max=500)),
         vol.Optional("attach_days"): vol.All(int, vol.Range(min=0, max=_MAX_DAYS)),
+        vol.Optional("calls_enabled"): bool,
+        vol.Optional("stun_url"): vol.All(str, vol.Length(max=300)),
+        vol.Optional("turn_url"): vol.All(str, vol.Length(max=300)),
+        vol.Optional("turn_secret"): vol.All(str, vol.Length(max=200)),
         vol.Optional("server_id"): str,
         vol.Optional("server_name"): vol.All(str, vol.Length(max=60)),
         vol.Optional("notify_targets"): {str: [str]},
@@ -2296,9 +2318,21 @@ async def ws_settings_save(hass: HomeAssistant, connection: ActiveConnection, ms
     c = _cfg(state)
     new = dict(c)
     for k in (*_GENERAL_KEYS, "personal_visible", "attach_enabled", "max_video_mb",
-              "max_video_remote_mb", "attach_days"):
+              "max_video_remote_mb", "max_file_mb", "attach_days"):
         if k in msg:
             new[k] = msg[k]
+    for key in ("stun_url", "turn_url"):
+        if key in msg:
+            val = " ".join(msg[key].replace(",", " ").split())
+            if val and not all(_ICE_URL_RE.match(u) for u in val.split()):
+                connection.send_error(msg["id"], "invalid_format",
+                                      "Адрес: stun:хост:порт или turn:хост:порт (несколько — через пробел)")
+                return
+            new[key] = val
+    if "turn_secret" in msg:
+        new["turn_secret"] = msg["turn_secret"].strip()
+    if "calls_enabled" in msg:
+        new["calls_enabled"] = msg["calls_enabled"]
     if "server_name" in msg:
         new["server_name"] = " ".join(msg["server_name"].split())
     if "server_id" in msg:
@@ -2637,6 +2671,8 @@ def _preview_text(m: dict) -> str:
     if not a:
         return t
     label = _ATT_LABEL.get(a.get("kind"), "Вложение")
+    if a.get("kind") == "file" and a.get("name") and not a.get("deleted"):
+        label = f"📎 {a['name']}"
     if a.get("deleted"):
         label += " (удалено)"
     return f"{label}: {t}" if t else label
@@ -2647,6 +2683,7 @@ def _attach_cfg(state: _State) -> dict[str, Any]:
     return {
         "enabled": bool(c.get("attach_enabled", True)),
         "max_video_mb": int(c.get("max_video_mb", 25) or 25),
+        "max_file_mb": int(c.get("max_file_mb", 25) or 25),
         "max_video_remote_mb": int(c.get("max_video_remote_mb", 15) or 15),
         "days": int(c.get("attach_days", 0) or 0),
     }
@@ -2779,6 +2816,7 @@ async def _attach_info(hass: HomeAssistant, state: _State) -> dict[str, Any]:
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "max_video_mb": _attach_cfg(state)["max_video_mb"],
         "max_video_remote_mb": _attach_cfg(state)["max_video_remote_mb"],
+        "max_file_mb": _attach_cfg(state)["max_file_mb"],
         "days": _attach_cfg(state)["days"],
     }
 
@@ -2817,13 +2855,15 @@ async def _handle_upload(hass: HomeAssistant, state: _State | None, user: Any,
     h = request.headers
     mime = h.get("Content-Type", "").split(";")[0].strip().lower()
     kind = _MIME_KIND.get(mime)
+    if kind is None and h.get("X-HAM-Kind", "") == "file":
+        kind, mime = "file", "application/octet-stream"
     if kind is None:
         return {"ok": False, "error": "unsupported"}, 415
     length = request.content_length
     if not length or length <= 0:
         return {"ok": False, "error": "invalid"}, 400
     limit = {"image": _MAX_IMAGE, "video": cfg["max_video_mb"] * 1024 * 1024,
-             "voice": _MAX_VOICE}[kind]
+             "voice": _MAX_VOICE, "file": cfg["max_file_mb"] * 1024 * 1024}[kind]
     if length > limit:
         return {"ok": False, "error": "too_large", "limit": limit}, 413
     _expire_uploads(state)
@@ -2864,7 +2904,7 @@ async def _handle_upload(hass: HomeAssistant, state: _State | None, user: Any,
         _unlink_paths([path])
         return {"ok": False, "error": "invalid"}, 400
     await hass.async_add_executor_job(f.close)
-    if total == 0 or not _sniff(head, mime):
+    if total == 0 or (kind != "file" and not _sniff(head, mime)):
         _unlink_paths([path])
         return {"ok": False, "error": "unsupported"}, 415
 
@@ -2878,7 +2918,7 @@ async def _handle_upload(hass: HomeAssistant, state: _State | None, user: Any,
     name = ""
     try:
         from urllib.parse import unquote
-        name = unquote(h.get("X-HAM-Name", ""))[:120]
+        name = _clean_name(unquote(h.get("X-HAM-Name", "")))
     except Exception:  # noqa: BLE001
         pass
     if kind == "voice" and mime not in ("audio/mp4", "audio/mpeg", "audio/aac"):
@@ -2921,7 +2961,7 @@ async def _commit_upload(hass: HomeAssistant, state: _State, user_id: str, uploa
     state.uploads.pop(upload_id, None)
     state.data["files"][upload_id] = {
         "chat_id": chat_id, "path": rel, "mime": up["mime"], "size": up["size"],
-        "kind": up["kind"], "ts": time.time()}
+        "kind": up["kind"], "ts": time.time(), "name": up.get("name", "")}
     att = {"id": upload_id, "kind": up["kind"], "mime": up["mime"], "size": up["size"]}
     if up["duration"] is not None:
         att["duration"] = round(up["duration"], 1)
@@ -2945,12 +2985,17 @@ async def _handle_file(hass: HomeAssistant, state: _State | None, user: Any,
     path = str(_files_base(state) / info["path"])
     if not await hass.async_add_executor_job(os.path.isfile, path):
         return web.Response(status=404)
-    return web.FileResponse(path, headers={
+    headers = {
         "Content-Type": info["mime"],
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "sandbox",
         "Cache-Control": "private, max-age=86400",
-    })
+    }
+    if info.get("kind") == "file":   # произвольные файлы только скачиваются, не открываются в браузере
+        headers["Content-Type"] = "application/octet-stream"
+        headers["Content-Disposition"] = (
+            "attachment; filename=\"file\"; filename*=UTF-8''" + quote(info.get("name") or "file", safe=""))
+    return web.FileResponse(path, headers=headers)
 
 
 class UploadView(HomeAssistantView):
@@ -3090,6 +3135,218 @@ async def ws_attach_path(hass: HomeAssistant, connection: ActiveConnection, msg:
         state.save()
     _LOGGER.info("Папка для вложений: %s", new_path)
     connection.send_result(msg["id"], {"attachments": await _attach_info(hass, state)})
+
+
+# ------------------------------------------------------------- звонки ---
+
+_CALL_RING = 45                  # сколько секунд звонок ждёт ответа
+_CALL_LOST = 30                  # сколько секунд участник может быть «не на связи»
+_CALL_DATA_MAX = 20000
+_DEFAULT_STUN = "stun:stun.l.google.com:19302"
+_ICE_URL_RE = re.compile(r"^(stun|stuns|turn|turns):[A-Za-z0-9._\-\[\]:]+(\?transport=(udp|tcp))?$")
+_CALL_TAG = "ha_messenger_call"
+
+
+def _calls_cfg(state: _State, secret: bool = True) -> dict[str, Any]:
+    c = _cfg(state)
+    out = {
+        "enabled": bool(c.get("calls_enabled", True)),
+        "stun_url": c.get("stun_url", _DEFAULT_STUN) if "stun_url" in c else _DEFAULT_STUN,
+        "turn_url": c.get("turn_url", ""),
+        "turn_secret_set": bool(c.get("turn_secret")),
+    }
+    if secret:
+        out["turn_secret"] = c.get("turn_secret", "")
+    return out
+
+
+def _ice_servers(state: _State, uid: str) -> list[dict[str, Any]]:
+    c = _calls_cfg(state)
+    servers: list[dict[str, Any]] = []
+    stun = [u for u in c["stun_url"].split() if u]
+    if stun:
+        servers.append({"urls": stun})
+    turn = [u for u in c["turn_url"].split() if u]
+    if turn and c["turn_secret"]:
+        username = f"{int(time.time()) + 6 * 3600}:{uid[:8]}"
+        cred = base64.b64encode(
+            hmac.new(c["turn_secret"].encode(), username.encode(), hashlib.sha1).digest()).decode()
+        servers.append({"urls": turn, "username": username, "credential": cred})
+    return servers
+
+
+def _call_of(state: _State, uid: str) -> dict | None:
+    for call in state.calls.values():
+        if uid in (call["caller"], call["callee"]):
+            return call
+    return None
+
+
+def _call_push(hass: HomeAssistant, state: _State, user: Any, caller_name: str) -> None:
+    if not state.conf.get(CONF_NOTIFY, True) or _pref(state, user.id, "mute_push"):
+        return
+    if any(s["user_id"] == user.id and s["visible"] for s in state.subs.values()):
+        return
+    for service, mobile in _notify_services(hass, state, user):
+        payload: dict[str, Any] = {"title": "📞 Входящий звонок", "message": f"{caller_name} звонит"}
+        if mobile:
+            payload["data"] = {"tag": _CALL_TAG, "group": "ha_messenger", "channel": "Звонки",
+                               "importance": "high", "priority": "high", "ttl": 0,
+                               "url": f"/{PANEL_URL_PATH}", "clickAction": f"/{PANEL_URL_PATH}"}
+        hass.async_create_task(_call_notify(hass, service, payload))
+
+
+def _call_push_clear(hass: HomeAssistant, state: _State, user: Any) -> None:
+    for service, mobile in _notify_services(hass, state, user):
+        if mobile:
+            hass.async_create_task(_call_notify(hass, service, {
+                "message": "clear_notification", "data": {"tag": _CALL_TAG}}))
+
+
+def _fmt_duration(sec: float) -> str:
+    sec = int(max(0, sec))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def _end_call(hass: HomeAssistant, state: _State, call: dict, outcome: str,
+              users: dict | None = None, by: str | None = None) -> None:
+    """Завершить звонок: события обеим сторонам, запись в чат, снять уведомление."""
+    if state.calls.pop(call["id"], None) is None:
+        return
+    a, b = call["caller"], call["callee"]
+    duration = time.time() - call["started"] if call.get("started") else 0
+    for uid in (a, b):
+        _push_event(state, [uid], {"event": "call", "type": "ended", "call_id": call["id"],
+                                   "outcome": outcome, "by": by, "duration": round(duration)})
+    text = {"ended": f"📞 Звонок завершён, {_fmt_duration(duration)}",
+            "declined": "📞 Звонок отклонён",
+            "missed": "📞 Пропущенный звонок",
+            "failed": "📞 Звонок не состоялся"}.get(outcome, "📞 Звонок завершён")
+    chat_id = _direct_id(a, b)
+    item = _add_message(state, chat_id, None, "", text, system=True)
+    _push_event(state, [a, b], {"event": "message", "chat_id": chat_id, "message": item})
+    if users is not None and b in users:
+        _call_push_clear(hass, state, users[b])
+
+
+async def _calls_tick(hass: HomeAssistant) -> None:
+    state: _State | None = hass.data.get(DOMAIN)
+    if state is None or not state.calls:
+        return
+    now = time.time()
+    users = await _active_users(hass)
+    online = {s["user_id"] for s in state.subs.values()}
+    for call in list(state.calls.values()):
+        if call["state"] == "ringing" and now - call["created"] > _CALL_RING:
+            _end_call(hass, state, call, "missed", users)
+            continue
+        for uid in (call["caller"], call["callee"]):
+            if uid in online or (call["state"] == "ringing" and uid == call["callee"]):
+                call["lost"].pop(uid, None)
+            else:
+                t0 = call["lost"].setdefault(uid, now)
+                if now - t0 > _CALL_LOST:
+                    _end_call(hass, state, call, "missed" if call["state"] == "ringing" else "ended", users, by=uid)
+                    break
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/call_config"})
+@websocket_api.async_response
+async def ws_call_config(hass: HomeAssistant, connection: ActiveConnection, msg: dict) -> None:
+    state = _ctx(hass, connection, msg)
+    if state is None:
+        return
+    me = connection.user
+    mine = _call_of(state, me.id)
+    pending = [{"call_id": c["id"], "from": c["caller"]} for c in state.calls.values()
+               if c["callee"] == me.id and c["state"] == "ringing"]
+    connection.send_result(msg["id"], {
+        "enabled": _calls_cfg(state, secret=False)["enabled"],
+        "ice": _ice_servers(state, me.id),
+        "turn": bool(_calls_cfg(state)["turn_url"] and _calls_cfg(state)["turn_secret"]),
+        "pending": pending,
+        "active": mine["id"] if mine and mine["state"] == "active" else None,
+    })
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/call_start", vol.Required("callee_id"): str})
+@websocket_api.async_response
+async def ws_call_start(hass: HomeAssistant, connection: ActiveConnection, msg: dict) -> None:
+    state = _ctx(hass, connection, msg)
+    if state is None:
+        return
+    me = connection.user
+    if not _calls_cfg(state, secret=False)["enabled"]:
+        connection.send_error(msg["id"], "disabled", "Звонки отключены администратором")
+        return
+    users = await _active_users(hass)
+    callee = users.get(msg["callee_id"])
+    if callee is None or callee.id == me.id:
+        connection.send_error(msg["id"], "invalid_user", "Пользователь недоступен")
+        return
+    if _call_of(state, me.id) is not None:
+        connection.send_error(msg["id"], "busy_self", "У вас уже идёт звонок")
+        return
+    if _call_of(state, callee.id) is not None:
+        connection.send_error(msg["id"], "busy", f"{_uname(callee)} сейчас разговаривает")
+        return
+    call = {"id": uuid.uuid4().hex, "caller": me.id, "callee": callee.id, "state": "ringing",
+            "created": time.time(), "started": None, "lost": {}}
+    state.calls[call["id"]] = call
+    _touch(state, me.id)
+    _push_event(state, [callee.id], {"event": "call", "type": "incoming", "call_id": call["id"],
+                                     "from": me.id, "from_name": _uname(me)})
+    _call_push(hass, state, callee, _uname(me))
+    connection.send_result(msg["id"], {"call_id": call["id"], "ice": _ice_servers(state, me.id)})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/call_signal",
+        vol.Required("call_id"): str,
+        vol.Required("kind"): vol.In(["accept", "decline", "hangup", "offer", "answer", "ice"]),
+        vol.Optional("data"): vol.Any(dict, str, None),
+    }
+)
+@websocket_api.async_response
+async def ws_call_signal(hass: HomeAssistant, connection: ActiveConnection, msg: dict) -> None:
+    state = _ctx(hass, connection, msg)
+    if state is None:
+        return
+    me = connection.user
+    call = state.calls.get(msg["call_id"])
+    if call is None or me.id not in (call["caller"], call["callee"]):
+        connection.send_error(msg["id"], "no_call", "Звонок уже завершён")
+        return
+    kind = msg["kind"]
+    other = call["callee"] if me.id == call["caller"] else call["caller"]
+    users = await _active_users(hass)
+    if kind in ("accept", "decline") and me.id != call["callee"]:
+        connection.send_error(msg["id"], "forbidden", "Недопустимое действие")
+        return
+    if kind in ("offer", "answer", "ice", "accept") and (
+            kind != "accept" and call["state"] != "active"
+            or kind == "accept" and call["state"] != "ringing"):
+        connection.send_error(msg["id"], "bad_state", "Звонок в другом состоянии")
+        return
+    if kind in ("offer", "answer", "ice") and len(json.dumps(msg.get("data"))) > _CALL_DATA_MAX:
+        connection.send_error(msg["id"], "too_large", "Слишком большие данные")
+        return
+    if kind == "decline":
+        _end_call(hass, state, call, "declined", users, by=me.id)
+    elif kind == "hangup":
+        outcome = "missed" if call["state"] == "ringing" else "ended"
+        _end_call(hass, state, call, outcome, users, by=me.id)
+    else:
+        if kind == "accept":
+            call["state"] = "active"
+            call["started"] = time.time()
+            _call_push_clear(hass, state, me)
+        _push_event(state, [other], {"event": "call", "type": kind, "call_id": call["id"],
+                                     "data": msg.get("data")})
+    _touch(state, me.id)
+    connection.send_result(msg["id"], {})
 
 
 # ----------------------------------------------- события с камер (сервис) ---
@@ -3234,6 +3491,7 @@ async def _svc_send(hass: HomeAssistant, call: Any) -> None:
 
 
 _COMMANDS = (
+    ws_call_config, ws_call_start, ws_call_signal,
     ws_users, ws_chats, ws_messages, ws_send, ws_read,
     ws_create_group, ws_update_group, ws_leave_group, ws_subscribe, ws_presence,
     ws_peers, ws_remote_chat, ws_retry, ws_typing,
@@ -3325,6 +3583,11 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     async def _tick(_now: datetime) -> None:
         await _process_outbox(hass)
+
+    async def _calls_cb(_now: datetime) -> None:
+        await _calls_tick(hass)
+
+    async_track_time_interval(hass, _calls_cb, timedelta(seconds=5))
 
     async_track_time_interval(hass, _tick, timedelta(seconds=_OUTBOX_TICK))
     if state.peers:
